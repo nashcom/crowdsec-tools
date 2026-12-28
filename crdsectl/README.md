@@ -22,7 +22,7 @@ Kept in sync with `crdsectl.sh help` - run that directly if this drifts.
 | `collections`                                     | List installed CrowdSec collections                                           |
 | `enroll <token>`                                  | Enroll this instance with the CrowdSec console (SaaS)                         |
 | `trust <ca-cert-path>`                            | Trust a self-hosted hub's CA (run before `register`, if needed)               |
-| `register <url> <login> <pw> <key>`               | Report to / consume decisions from a self-hosted hub (`--force` overwrites)   |
+| `register <url> <login> <pw> <key>`               | Report to / consume decisions from a hub (`-` asks for pw/key, `--force`)     |
 | `block <IP> [duration]`                           | Add a CrowdSec decision                                                       |
 | `unblock <IP>`                                    | Delete CrowdSec decisions for an IP                                           |
 | `blocktest [IP] [duration]`                       | Block a test IP and verify nftables (default 1.2.3.4, 10m)                    |
@@ -34,7 +34,7 @@ Kept in sync with `crdsectl.sh help` - run that directly if this drifts.
 | `capi register`                                   | Opt in to CrowdSec's Central API (off by default)                             |
 | `geoip source [url-prefix]`                       | Show or set geoip-enrich's GeoLite2 mmdb source (or set CRDSECTL_GEOIP_URL)   |
 | `firewall`                                        | Show CrowdSec nftables rules                                                  |
-| `log [lines]`                                     | Show CrowdSec journal (default: 100 lines)                                    |
+| `log [lines]`                                     | Show CrowdSec journal, on Alpine the log file (default: 100 lines)            |
 | `reload`                                          | Validate and reload CrowdSec                                                  |
 | `restart`                                         | Validate and restart CrowdSec and bouncer                                     |
 | `systemd [cmd]`                                   | Manage CrowdSec and bouncer services                                          |
@@ -43,7 +43,7 @@ Kept in sync with `crdsectl.sh help` - run that directly if this drifts.
 
 ## Quick start
 
-On a Domino server (Debian/Ubuntu or RHEL/Fedora):
+On a Domino server (Debian/Ubuntu, RHEL/Fedora or Alpine):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nashcom/crowdsec-tools/main/crdsectl/crdsectl.sh -o crdsectl.sh
@@ -83,6 +83,8 @@ Three tiers of self-test, from least to most invasive:
   be verified inside a container (restricted netfilter access, even `--privileged` - WSL2 in particular) -
   `blocktest` detects this, skips the pointless wait, and instead confirms the decision itself via
   `cscli decisions list`, reporting "NOT VERIFIED (container)" for enforcement rather than a misleading "FAILED".
+  The IP address is matched exactly (`1.2.3.4` does not match `11.2.3.40`), and only CrowdSec's own `nftables` tables
+  are searched, or the whole ruleset if no table is named after CrowdSec.
   On a genuine failure, it also checks whether the IP's octets got reversed in nftables (`2.3.4.10` -> `10.4.3.2`)
   and reports that distinctly, with a specific fix, instead of a generic "not found, go check journalctl."
 - `crdsectl logtest [IP]` - the real thing: appends real synthetic log lines to the live output log and waits for CrowdSec to genuinely detect, parse, and score them on its own (log -> parser -> scenario -> decision -> bouncer -> nftables, nothing bypassed). Permanently adds lines to the real log file - not undoable.
@@ -93,6 +95,38 @@ Alternatively, a piped remote install:
 export CRDSECTL_URL=https://raw.githubusercontent.com/nashcom/crowdsec-tools/main/crdsectl/crdsectl.sh
 curl -fsSL "$CRDSECTL_URL" | sudo -E bash -
 ```
+
+## Alpine Linux
+
+Alpine uses `apk` and OpenRC. `crdsectl` needs `bash` and `curl`, then install as usual (as `root`):
+
+```bash
+apk add bash curl
+curl -fsSL https://raw.githubusercontent.com/nashcom/crowdsec-tools/main/crdsectl/crdsectl.sh -o crdsectl.sh
+bash crdsectl.sh install
+crdsectl status
+```
+
+Tested on Alpine 3.25 with Domino in a container and `/local/notesdata` on the host: `test`, `blocktest`, `logtest` and
+`register` against the local API. Not tested: a real hub, a reboot, and a real Domino login failure.
+
+`install` can be run again. All commands are the same as on the other platforms, `systemd [cmd]` controls the OpenRC
+services. Differences:
+
+| Topic            | Alpine                                                                                      |
+|------------------|---------------------------------------------------------------------------------------------|
+| Engine package   | from the release if it has one, otherwise `edge/testing`, added as tagged repo `@testing`   |
+| Bouncer          | `cs-firewall-bouncer`, switched to nftables mode by `install`                               |
+| Registration     | agent, bouncer key and `crowdsecurity/linux` collection are set up by `install`             |
+| SSH detection    | reads `/var/log/messages`                                                                   |
+| Services and log | `rc-service`, `rc-update`, `/var/log/crowdsec/crowdsec.log`                                 |
+
+Packages from `edge/testing` have no stable release promise. `apk upgrade` updates them without restarting CrowdSec.
+Restarting the `nftables` service flushes all rules, so run `crdsectl restart` afterwards. A host firewall loaded with
+`rc-service nftables reload` keeps CrowdSec's tables, as long as its rules file has no `flush ruleset`.
+
+SSH login failures are detected too, so repeated failures can ban your own address, including for SSH. To remove a
+ban use `crdsectl unblock <ip>` from another address or the console.
 
 ## Reporting to a central hub (optional)
 
@@ -109,6 +143,19 @@ crdsectl register <hub-url> <machine-login> <machine-password> <bouncer-key> [--
 and `<bouncer-key>` come from running `../crdsec-hub/crdsec-hub.sh register` (or `addmachine`/`addbouncer`
 separately) on the hub, not from this script. Live-tested end to end 2026-08-21: a registered agent's alert reached
 the hub and was visible via the hub's own `alerts`/`decisions` commands.
+
+The password and the key can be given as arguments as shown above. Arguments end up in the shell history and are
+visible in the process list. Use `-` instead of either one to read it from a hidden prompt or from a pipe. With two
+`-`, the password comes first, one line each:
+
+```bash
+crdsectl register <hub-url> <machine-login> - -                          # asks for both
+crdsectl register <hub-url> <machine-login> - <bouncer-key> < pw.txt     # password from a file
+crdsectl register <hub-url> <machine-login> - - < secrets.txt            # line 1 password, line 2 key
+```
+
+Keep such a file readable for its owner only, with Unix line endings (a Windows line ending becomes part of the
+secret). Don't pipe a typed secret with `echo`, that puts it into the shell history again.
 
 `register` checks it can actually reach `<hub-url>` (including TLS certificate validation) before touching any
 config - if you forgot `trust` first, or the URL/network path is wrong, it fails immediately with a clear message
@@ -170,7 +217,8 @@ and any Console-managed blocklists you've subscribed to.
 **Off by default.** The `crowdsec` package's own postinst auto-registers with CAPI unless
 `/etc/crowdsec/online_api_credentials.yaml` already exists and is non-empty (verified against Debian's actual
 postinst script) - `install` pre-creates a placeholder file for exactly that reason, so a fresh `crdsectl install`
-never registers with a third party without an explicit choice. Opt in any time afterward:
+never registers with a third party without an explicit choice. The Alpine package does not register on its own.
+Opt in any time afterward:
 
 ```bash
 crdsectl capi register     # register for real, and enable sharing + pulling in one step
@@ -212,15 +260,18 @@ scenario files) it's hub-installed content crdsectl doesn't own. Verified agains
 unless `--force` is passed, so the override survives normal use - only an explicit `--force` upgrade of that item
 would revert it to CrowdSec's stock URL.
 
-`crdsectl status` includes a "GeoIP data" block showing each `.mmdb`'s local path, size, last-updated time, and
-configured source - read live from `geoip-enrich.yaml` and the data directory, so it reflects whatever source is
-currently set.
+`crdsectl status` includes a "GeoIP data" block showing each `.mmdb`'s local path, size, mtime, and configured
+source - read live from `geoip-enrich.yaml` and the data directory, so it reflects whatever source is currently
+set. The mtime/age shown is the local file's own last write/check time, **not** the database's actual build date -
+verified against CrowdSec's own downloader source (`go-cs-lib/downloader`): it never stamps the file with the
+remote's `Last-Modified` date, and even touches mtime to now on a content-unchanged re-check. Getting the real
+build date requires reading the `.mmdb`'s own embedded metadata (MaxMind's `build_epoch` field) - out of scope
+here; being handled as a separate tool.
 
 ## Files
 
 | File                              | Purpose                                                                                                   |
 |-----------------------------------|-----------------------------------------------------------------------------------------------------------|
-| --------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `crdsectl.sh`                     | The actual deliverable. Everything else here is test tooling for it.                                      |
 | `Dockerfile`                      | Ubuntu + systemd + dbus, for a real init system to exercise the systemctl/journalctl-backed commands.     |
 | `run-install-test-container.sh`   | Builds and starts that test container.                                                                    |
@@ -262,7 +313,5 @@ full install.
 
 ## Known limitation
 
-Blocking has only been verified from inside this test container, not against real Domino traffic on a real machine.
-With `NETWORK_MODE=host` (the default), the bouncer's nftables rules do apply to the real host network stack -
-closer to production than the earlier bridge-only setup - but this still hasn't been confirmed to actually protect
-a real Domino instance's traffic end to end.
+Blocking has been verified with test addresses and test log lines on Ubuntu 26.04, on Alpine 3.25 and in the test
+container. It has not been confirmed with a real Domino login failure from a remote client.

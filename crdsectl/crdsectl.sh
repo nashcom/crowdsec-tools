@@ -18,7 +18,7 @@
 # See the License for the specific language governing permissions and     #
 # limitations under the License.                                          #
 #                                                                         #
-# Version 0.9.10                                                          #
+# Version 0.9.14                                                          #
 #                                                                         #
 # Install, configure and operate CrowdSec as a per-service brute-force /  #
 # auth-failure guard. Manages two components: "crowdsec" (detects,        #
@@ -29,11 +29,22 @@
 #                                                                         #
 ###########################################################################
 
-CRDSECTL_VERSION="0.9.10"
+CRDSECTL_VERSION="0.9.14"
 CRDSECTL_CONFIG_VERSION="1"
 
 CROWDSEC_SERVICE="crowdsec"
 BOUNCER_SERVICE="crowdsec-firewall-bouncer"
+
+# Alpine Linux runs OpenRC instead of systemd and names the bouncer differently.
+INIT_SYSTEM="systemd"
+
+if [ -f /etc/alpine-release ] && command -v rc-service >/dev/null 2>&1; then
+  INIT_SYSTEM="openrc"
+  BOUNCER_SERVICE="cs-firewall-bouncer"
+fi
+
+CROWDSEC_BOUNCER_CONFIG="/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml"
+CROWDSEC_LOG_FILE="/var/log/crowdsec/crowdsec.log"
 
 CROWDSEC_ACQUIS_DIR="/etc/crowdsec/acquis.d"
 CROWDSEC_PARSER_DIR="/etc/crowdsec/parsers/s01-parse"
@@ -167,6 +178,88 @@ require_root()
 }
 
 
+# Service control for systemd and OpenRC. "is-active" and "is-enabled" only set
+# the return code.
+svc()
+{
+  local action="$1"
+  local service="$2"
+
+  if [ "$INIT_SYSTEM" != "openrc" ]; then
+    case "$action" in
+      is-active|is-enabled)
+        systemctl "$action" --quiet "$service" 2>/dev/null
+        ;;
+      status)
+        systemctl status "$service"
+        ;;
+      *)
+        $SUDO systemctl "$action" "$service"
+        ;;
+    esac
+    return
+  fi
+
+  case "$action" in
+    is-active)
+      rc-service "$service" status >/dev/null 2>&1
+      ;;
+    is-enabled)
+      rc-update show default 2>/dev/null | awk '{print $1}' | grep -qx "$service"
+      ;;
+    status)
+      rc-service "$service" status
+      ;;
+    enable)
+      $SUDO rc-update add "$service" default
+      ;;
+    disable)
+      $SUDO rc-update del "$service" default
+      ;;
+    start|restart)
+      $SUDO rc-service "$service" "$action" || return 1
+      wait_for_lapi "$service"
+      ;;
+    *)
+      $SUDO rc-service "$service" "$action"
+      ;;
+  esac
+}
+
+
+# OpenRC returns as soon as the process is started. systemd waits until CrowdSec
+# is ready, and the bouncer depends on that.
+wait_for_lapi()
+{
+  [ "$1" = "$CROWDSEC_SERVICE" ] || return 0
+
+  local waited=0
+
+  while [ "$waited" -lt 60 ]; do
+    $SUDO cscli lapi status >/dev/null 2>&1 && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  log_info "CrowdSec local API did not answer within ${waited}s."
+}
+
+
+# Commands an admin can run to look into a failed service
+show_service_hint()
+{
+  local service="$1"
+
+  if [ "$INIT_SYSTEM" = "openrc" ]; then
+    echo "  rc-service ${service} status"
+    echo "  tail -n 50 ${CROWDSEC_LOG_FILE}"
+  else
+    echo "  systemctl status ${service}"
+    echo "  journalctl -u ${service} --no-pager -n 50"
+  fi
+}
+
+
 detect_pkg_mgr()
 {
   if have_command apt-get; then
@@ -181,6 +274,11 @@ detect_pkg_mgr()
 
   if have_command yum; then
     PKG_MGR="yum"
+    return 0
+  fi
+
+  if have_command apk; then
+    PKG_MGR="apk"
     return 0
   fi
 
@@ -201,6 +299,10 @@ pkg_update()
 
     yum)
       $SUDO yum makecache
+      ;;
+
+    apk)
+      $SUDO apk update
       ;;
 
     *)
@@ -224,6 +326,10 @@ pkg_install()
 
     yum)
       $SUDO yum install -y "$@"
+      ;;
+
+    apk)
+      $SUDO apk add "$@"
       ;;
 
     *)
@@ -711,6 +817,68 @@ check_lapi_port_free()
 }
 
 
+# Alpine releases may not ship the CrowdSec engine, only edge/testing does. The
+# repository is added tagged, so only packages requested with "@testing" come
+# from there.
+install_engine_alpine()
+{
+  local testing_repo="https://dl-cdn.alpinelinux.org/alpine/edge/testing"
+
+  if $SUDO apk add crowdsec crowdsec-openrc 2>/dev/null; then
+    return 0
+  fi
+
+  if ! grep -q "^@testing " /etc/apk/repositories; then
+    echo "Adding tagged repository: @testing ${testing_repo}"
+    echo "@testing ${testing_repo}" | $SUDO tee -a /etc/apk/repositories >/dev/null || return 1
+    pkg_update || return 1
+  fi
+
+  pkg_install crowdsec@testing crowdsec-openrc@testing
+}
+
+
+# Debian and RHEL packages register the agent and install the base collection
+# in their post-install scripts. Alpine packages don't, so it is done here.
+# Safe to run again.
+configure_engine_alpine()
+{
+  $SUDO mkdir -p /var/log/crowdsec || return 1
+
+  if ! $SUDO grep -q "^login:" /etc/crowdsec/local_api_credentials.yaml 2>/dev/null; then
+    $SUDO cscli machines add --auto --force || return 1
+  fi
+
+  # Read the system log for SSH detection, as the Debian package does. CrowdSec
+  # also needs at least one log source to start.
+  if [ -e /var/log/messages ] && ! $SUDO test -e "${CROWDSEC_ACQUIS_DIR}/syslog.yaml"; then
+    $SUDO mkdir -p "$CROWDSEC_ACQUIS_DIR" || return 1
+    printf 'filenames:\n  - /var/log/messages\n\nlabels:\n  type: syslog\n' | $SUDO tee "${CROWDSEC_ACQUIS_DIR}/syslog.yaml" >/dev/null || return 1
+  fi
+
+  $SUDO cscli hub update || return 1
+  $SUDO cscli collections install crowdsecurity/linux || return 1
+  $SUDO cscli parsers install crowdsecurity/whitelists || return 1
+}
+
+
+configure_bouncer_alpine()
+{
+  # The packaged default is iptables mode
+  $SUDO sed -i 's/^mode:.*/mode: nftables/' "$CROWDSEC_BOUNCER_CONFIG" || return 1
+  $SUDO chmod 600 "$CROWDSEC_BOUNCER_CONFIG" || return 1
+
+  # An existing key is kept, for example after "register" with a hub
+  $SUDO grep -qE '^api_key:[[:space:]]*[^[:space:]]' "$CROWDSEC_BOUNCER_CONFIG" && return 0
+
+  local key
+  key=$($SUDO cscli bouncers add "crdsectl-firewall-bouncer-$(date +%s)" -o raw) || return 1
+  [ -n "$key" ] || return 1
+
+  printf 's#^api_key:.*#api_key: %s#\n' "$key" | $SUDO sed -i -f - "$CROWDSEC_BOUNCER_CONFIG"
+}
+
+
 install_crowdsec()
 {
   local log_file_override="$1"
@@ -719,7 +887,7 @@ install_crowdsec()
   require_root || return 1
 
   if ! detect_pkg_mgr; then
-    log_err "Version ${CRDSECTL_VERSION} currently supports Debian/Ubuntu (apt) and RHEL/Fedora (dnf/yum) installations only."
+    log_err "Version ${CRDSECTL_VERSION} currently supports Debian/Ubuntu (apt), RHEL/Fedora (dnf/yum) and Alpine (apk) installations only."
     return 1
   fi
 
@@ -742,7 +910,7 @@ install_crowdsec()
     # not fail on that.
     check_lapi_port_free || return 1
 
-    echo "Installing CrowdSec repository..."
+    [ "$PKG_MGR" = "apk" ] || echo "Installing CrowdSec repository..."
 
     pkg_update || return 1
 
@@ -753,22 +921,25 @@ install_crowdsec()
     # Not fatal if this fails - nsh_cmp() falls back to sha256sum without it.
     have_command cmp || pkg_install diffutils
 
-    local install_script
-    install_script=$(mktemp) || return 1
+    # Alpine installs from its own repositories
+    if [ "$PKG_MGR" != "apk" ]; then
+      local install_script
+      install_script=$(mktemp) || return 1
 
-    if ! curl -fsSL https://install.crowdsec.net -o "$install_script"; then
-      log_err "Failed to download CrowdSec install script from install.crowdsec.net."
+      if ! curl -fsSL https://install.crowdsec.net -o "$install_script"; then
+        log_err "Failed to download CrowdSec install script from install.crowdsec.net."
+        rm -f "$install_script"
+        return 1
+      fi
+
+      $SUDO sh "$install_script"
+      local install_rc=$?
       rm -f "$install_script"
-      return 1
-    fi
 
-    $SUDO sh "$install_script"
-    local install_rc=$?
-    rm -f "$install_script"
-
-    if [ $install_rc -ne 0 ]; then
-      log_err "CrowdSec install script failed."
-      return 1
+      if [ $install_rc -ne 0 ]; then
+        log_err "CrowdSec install script failed."
+        return 1
+      fi
     fi
   else
     log_info "CrowdSec already installed."
@@ -776,7 +947,11 @@ install_crowdsec()
 
   # Both apt and dnf/yum repos split -iptables / -nftables variants; this
   # project's scope is nftables, so always pick that variant explicitly.
-  local bouncer_package="crowdsec-firewall-bouncer-nftables"
+  local bouncer_packages="crowdsec-firewall-bouncer-nftables"
+
+  if [ "$PKG_MGR" = "apk" ]; then
+    bouncer_packages="cs-firewall-bouncer cs-firewall-bouncer-openrc"
+  fi
 
   pkg_update || return 1
 
@@ -801,12 +976,22 @@ install_crowdsec()
   # post-install step registers itself with crowdsec's local API - if
   # crowdsec isn't already up when that runs, registration silently fails
   # and the bouncer is left with an unusable placeholder API key.
-  pkg_install crowdsec || return 1
+  if [ "$PKG_MGR" = "apk" ]; then
+    install_engine_alpine || return 1
+    configure_engine_alpine || return 1
+  else
+    pkg_install crowdsec || return 1
+  fi
 
-  $SUDO systemctl enable "$CROWDSEC_SERVICE" || return 1
-  $SUDO systemctl restart "$CROWDSEC_SERVICE" || return 1
+  svc enable "$CROWDSEC_SERVICE" || return 1
+  svc restart "$CROWDSEC_SERVICE" || return 1
 
-  pkg_install "$bouncer_package" || return 1
+  # shellcheck disable=SC2086
+  pkg_install $bouncer_packages || return 1
+
+  if [ "$PKG_MGR" = "apk" ]; then
+    configure_bouncer_alpine || return 1
+  fi
 
   update_domino_config "$log_file_override"
   local update_rc=$?
@@ -815,10 +1000,10 @@ install_crowdsec()
     return 1
   fi
 
-  $SUDO systemctl enable "$BOUNCER_SERVICE" || return 1
+  svc enable "$BOUNCER_SERVICE" || return 1
 
-  $SUDO systemctl restart "$CROWDSEC_SERVICE" || return 1
-  $SUDO systemctl restart "$BOUNCER_SERVICE" || return 1
+  svc restart "$CROWDSEC_SERVICE" || return 1
+  svc restart "$BOUNCER_SERVICE" || return 1
 
   if [ -n "$enroll_token" ]; then
     echo
@@ -843,7 +1028,7 @@ service_state()
 {
   local service="$1"
 
-  if systemctl is-active --quiet "$service" 2>/dev/null; then
+  if svc is-active "$service"; then
     echo "running"
   else
     echo "not running"
@@ -855,7 +1040,7 @@ enabled_state()
 {
   local service="$1"
 
-  if systemctl is-enabled --quiet "$service" 2>/dev/null; then
+  if svc is-enabled "$service"; then
     echo "enabled"
   else
     echo "not enabled"
@@ -1019,7 +1204,7 @@ show_or_set_duration()
 
   echo "Default ban duration set to ${new_duration} (backup: ${backup})."
   echo "Restarting ${CROWDSEC_SERVICE}..."
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
 }
 
 
@@ -1100,7 +1285,7 @@ show_or_set_progressive()
 
   echo "Progressive ban turned ${action} (backup: ${backup})."
   echo "Restarting ${CROWDSEC_SERVICE}..."
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
 }
 
 
@@ -1149,7 +1334,7 @@ edit_profiles()
 
   echo "profiles.yaml updated (backup: ${backup})."
   echo "Restarting ${CROWDSEC_SERVICE}..."
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
 }
 
 
@@ -1388,7 +1573,7 @@ show_or_set_capi_send()
 
   echo "Signal sharing turned ${action} (backup: ${CROWDSEC_CONFIG_FILE}.bak)."
   echo "Restarting ${CROWDSEC_SERVICE}..."
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
 }
 
 
@@ -1439,7 +1624,7 @@ show_or_set_capi_pull()
 
   echo "Pulling blocklists turned ${action} (backup: ${CROWDSEC_CONFIG_FILE}.bak)."
   echo "Restarting ${CROWDSEC_SERVICE}..."
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
 }
 
 
@@ -1478,7 +1663,7 @@ capi_register()
   set_capi_pull true
 
   echo "Registered. Restarting ${CROWDSEC_SERVICE}..."
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
 }
 
 
@@ -1602,7 +1787,7 @@ show_or_set_geoip_source()
 
   echo "GeoIP source set to ${url_prefix} (backup: ${backup})."
   echo "Restarting ${CROWDSEC_SERVICE}..."
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
 }
 
 
@@ -1667,7 +1852,7 @@ show_status()
   echo
 
   local creds_file="/etc/crowdsec/local_api_credentials.yaml"
-  local bouncer_config="/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml"
+  local bouncer_config="$CROWDSEC_BOUNCER_CONFIG"
 
   if $SUDO test -e "$creds_file"; then
     local lapi_url lapi_login
@@ -1738,16 +1923,30 @@ show_status()
       geoip_path="${CROWDSEC_DATA_DIR}/${geoip_file}"
 
       if [ -e "$geoip_path" ]; then
-        local geoip_size geoip_mtime
+        local geoip_size geoip_mtime geoip_epoch geoip_age_days
         geoip_size=$(stat -c '%s' "$geoip_path" 2>/dev/null | numfmt --to=iec --suffix=B 2>/dev/null)
+        # BusyBox has no numfmt
+        [ -n "$geoip_size" ] || geoip_size=$(du -h "$geoip_path" 2>/dev/null | cut -f1)
         geoip_mtime=$(stat -c '%y' "$geoip_path" 2>/dev/null | cut -d'.' -f1)
-        printf "%-24s :  %s (%s, updated %s)\n" "$geoip_file" "$geoip_path" "${geoip_size:-?}" "${geoip_mtime:-?}"
+        geoip_epoch=$(stat -c '%Y' "$geoip_path" 2>/dev/null)
+        if [ -n "$geoip_epoch" ]; then
+          geoip_age_days=$(awk -v e="$geoip_epoch" -v n="$(date +%s)" 'BEGIN { printf "%.1f", (n - e) / 86400 }')
+        fi
+        printf "%-24s :  %s (%s, local mtime %s, %s days ago)\n" "$geoip_file" "$geoip_path" "${geoip_size:-?}" "${geoip_mtime:-?}" "${geoip_age_days:-?}"
       else
         printf "%-24s :  %s\n" "$geoip_file" "missing (${geoip_path})"
       fi
 
       printf "%-24s :  %s\n" "  source" "$geoip_url"
     done <<< "$geoip_entries"
+
+    # Explicitly not "database age": this is the local file's own mtime -
+    # when cscli last wrote or re-verified it, not MaxMind/CrowdSec's actual
+    # build/publish date for the data itself (CrowdSec's downloader never
+    # stamps the file with the remote's Last-Modified date, confirmed
+    # against its own source - and even touches mtime to now on a
+    # content-unchanged re-check).
+    echo "  (mtime = local file's last write/check, not the database's actual build date)"
   fi
 
   echo
@@ -1852,14 +2051,14 @@ test_crdsectl()
     errors=$((errors + 1))
   fi
 
-  if systemctl is-active --quiet "$CROWDSEC_SERVICE" 2>/dev/null; then
+  if svc is-active "$CROWDSEC_SERVICE"; then
     printf "%-24s :  %s\n" "CrowdSec service" "OK"
   else
     printf "%-24s :  %s\n" "CrowdSec service" "NOT RUNNING"
     errors=$((errors + 1))
   fi
 
-  if systemctl is-active --quiet "$BOUNCER_SERVICE" 2>/dev/null; then
+  if svc is-active "$BOUNCER_SERVICE"; then
     printf "%-24s :  %s\n" "Firewall bouncer" "OK"
   else
     printf "%-24s :  %s\n" "Firewall bouncer" "NOT RUNNING"
@@ -1956,7 +2155,7 @@ enroll_console()
 
   echo
   echo "Reloading CrowdSec..."
-  $SUDO systemctl reload "$CROWDSEC_SERVICE"
+  svc reload "$CROWDSEC_SERVICE"
 }
 
 
@@ -1990,7 +2189,7 @@ install_trusted_root()
   echo
 
   case "$PKG_MGR" in
-    apt)
+    apt|apk)
       pkg_install ca-certificates || return 1
       $SUDO cp -f "$ca_cert_source" /usr/local/share/ca-certificates/crdsectl-hub-ca.crt || return 1
       $SUDO update-ca-certificates || return 1
@@ -2023,7 +2222,7 @@ trust_root()
   require_root || return 1
 
   if ! detect_pkg_mgr; then
-    log_err "Version ${CRDSECTL_VERSION} currently supports Debian/Ubuntu (apt) and RHEL/Fedora (dnf/yum) installations only."
+    log_err "Version ${CRDSECTL_VERSION} currently supports Debian/Ubuntu (apt), RHEL/Fedora (dnf/yum) and Alpine (apk) installations only."
     return 1
   fi
 
@@ -2128,6 +2327,20 @@ check_local_override()
 }
 
 
+# Reads a secret without echoing it, so it stays out of the shell history and
+# the process list. The prompt goes to stderr, the value to stdout.
+read_secret()
+{
+  local value=""
+
+  [ -t 0 ] && printf '%s: ' "$1" >&2
+  IFS= read -rs value
+  [ -t 0 ] && echo >&2
+
+  printf '%s' "$value"
+}
+
+
 register_lapi()
 {
   local hub_url="$1"
@@ -2147,6 +2360,15 @@ register_lapi()
   fi
 
   shift 4
+
+  # "-" instead of the password or key asks for it
+  [ "$machine_password" = "-" ] && machine_password=$(read_secret "Machine password")
+  [ "$bouncer_key" = "-" ] && bouncer_key=$(read_secret "Bouncer key")
+
+  if [ -z "$machine_password" ] || [ -z "$bouncer_key" ]; then
+    log_err "No machine password or bouncer key entered."
+    return 1
+  fi
 
   local force="no"
   while [ $# -gt 0 ]; do
@@ -2174,7 +2396,7 @@ register_lapi()
   fi
 
   local creds_file="/etc/crowdsec/local_api_credentials.yaml"
-  local bouncer_config="/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml"
+  local bouncer_config="$CROWDSEC_BOUNCER_CONFIG"
 
   if ! $SUDO test -e "$bouncer_config"; then
     log_err "Bouncer config not found at ${bouncer_config}. Is the firewall bouncer installed?"
@@ -2213,10 +2435,8 @@ EOF
     return 1
   }
 
-  sed -i \
-    -e "s#^api_url:.*#api_url: ${hub_url}/#" \
-    -e "s#^api_key:.*#api_key: ${bouncer_key}#" \
-    "$bouncer_tmp"
+  # The key goes to sed through a pipe to keep it out of the process list
+  sed -i -f <(printf 's#^api_url:.*#api_url: %s/#\ns#^api_key:.*#api_key: %s#\n' "$hub_url" "$bouncer_key") "$bouncer_tmp"
 
   local backup_dir="${tmpdir}/backup"
   mkdir -p "$backup_dir"
@@ -2273,8 +2493,8 @@ EOF
 
   rm -rf "$tmpdir"
 
-  $SUDO systemctl restart "$CROWDSEC_SERVICE" || return 1
-  $SUDO systemctl restart "$BOUNCER_SERVICE" || return 1
+  svc restart "$CROWDSEC_SERVICE" || return 1
+  svc restart "$BOUNCER_SERVICE" || return 1
 
   echo
   echo "This agent now reports its own decisions to, and consumes decisions"
@@ -2322,6 +2542,25 @@ unblock_ip()
 }
 
 
+# The firewall bouncer's own tables, or the whole ruleset if no table is named
+# after CrowdSec (custom table names).
+list_bouncer_rules()
+{
+  local tables family name
+
+  tables=$($SUDO nft list tables 2>/dev/null | awk '$3 ~ /crowdsec/ { print $2, $3 }')
+
+  if [ -z "$tables" ]; then
+    $SUDO nft list ruleset
+    return
+  fi
+
+  while read -r family name; do
+    $SUDO nft list table "$family" "$name" </dev/null
+  done <<< "$tables"
+}
+
+
 test_block()
 {
   local ip="${1:-1.2.3.4}"
@@ -2362,7 +2601,7 @@ test_block()
     echo "--privileged - WSL2 in particular). Checking that the decision"
     echo "itself was actually created instead:"
 
-    if $SUDO cscli decisions list -o raw 2>/dev/null | grep -q "$ip"; then
+    if $SUDO cscli decisions list -o raw 2>/dev/null | grep -qwF -- "$ip"; then
       decision_confirmed=1
     fi
   else
@@ -2370,7 +2609,7 @@ test_block()
     echo "Checking nftables for sync (up to ${wait_secs}s)..."
 
     while [ "$waited" -lt "$wait_secs" ]; do
-      if $SUDO nft list ruleset | grep -q "$ip"; then
+      if list_bouncer_rules | grep -qwF -- "$ip"; then
         synced=1
         break
       fi
@@ -2400,8 +2639,7 @@ test_block()
       echo
       echo "${ip} was not found in \"cscli decisions list\" either - this is a"
       echo "real failure, not just the container's nftables limitation. Check:"
-      echo "  systemctl status ${CROWDSEC_SERVICE}"
-      echo "  journalctl -u ${CROWDSEC_SERVICE} --no-pager -n 50"
+      show_service_hint "$CROWDSEC_SERVICE"
     fi
   else
     printf "%-24s :  %s\n" "Firewall block" "FAILED"
@@ -2414,7 +2652,7 @@ test_block()
         ;;
     esac
 
-    if [ -n "$reversed_ip" ] && $SUDO nft list ruleset | grep -q "$reversed_ip"; then
+    if [ -n "$reversed_ip" ] && list_bouncer_rules | grep -qwF -- "$reversed_ip"; then
       echo "${ip} wasn't found, but ${reversed_ip} (its octets reversed) was."
       echo "The decision itself is correct (check with \"crdsectl decisions\")."
       echo "This is a known bug in the plain \"crowdsec-firewall-bouncer\""
@@ -2424,8 +2662,7 @@ test_block()
       echo "it doesn't, this needs reporting upstream to CrowdSec."
     else
       echo "${ip} was not found in the nftables ruleset. Check:"
-      echo "  systemctl status ${BOUNCER_SERVICE}"
-      echo "  journalctl -u ${BOUNCER_SERVICE} --no-pager -n 50"
+      show_service_hint "$BOUNCER_SERVICE"
     fi
   fi
 
@@ -2494,7 +2731,7 @@ test_log()
   local detected=0
 
   while [ "$waited" -lt "$wait_secs" ]; do
-    if $SUDO cscli decisions list -o raw 2>/dev/null | grep -q "$ip"; then
+    if $SUDO cscli decisions list -o raw 2>/dev/null | grep -qwF -- "$ip"; then
       detected=1
       break
     fi
@@ -2549,7 +2786,12 @@ show_log()
   esac
 
   require_root || return 1
-  $SUDO journalctl -u "$CROWDSEC_SERVICE" -n "$lines" --no-pager
+
+  if [ "$INIT_SYSTEM" = "openrc" ]; then
+    $SUDO tail -n "$lines" "$CROWDSEC_LOG_FILE"
+  else
+    $SUDO journalctl -u "$CROWDSEC_SERVICE" -n "$lines" --no-pager
+  fi
 }
 
 
@@ -2562,7 +2804,7 @@ reload_crowdsec()
     return 1
   fi
 
-  $SUDO systemctl reload "$CROWDSEC_SERVICE"
+  svc reload "$CROWDSEC_SERVICE"
 }
 
 
@@ -2575,8 +2817,8 @@ restart_crowdsec()
     return 1
   fi
 
-  $SUDO systemctl restart "$CROWDSEC_SERVICE"
-  $SUDO systemctl restart "$BOUNCER_SERVICE"
+  svc restart "$CROWDSEC_SERVICE"
+  svc restart "$BOUNCER_SERVICE"
 }
 
 
@@ -2587,21 +2829,21 @@ systemd_command()
   require_root || return 1
 
   if [ -z "$command" ]; then
-    systemctl status "$CROWDSEC_SERVICE"
+    svc status "$CROWDSEC_SERVICE"
     echo
-    systemctl status "$BOUNCER_SERVICE"
+    svc status "$BOUNCER_SERVICE"
     return
   fi
 
   case "$command" in
     start|stop|restart|enable|disable)
-      $SUDO systemctl "$command" "$CROWDSEC_SERVICE"
-      $SUDO systemctl "$command" "$BOUNCER_SERVICE"
+      svc "$command" "$CROWDSEC_SERVICE"
+      svc "$command" "$BOUNCER_SERVICE"
       ;;
     status)
-      systemctl status "$CROWDSEC_SERVICE"
+      svc status "$CROWDSEC_SERVICE"
       echo
-      systemctl status "$BOUNCER_SERVICE"
+      svc status "$BOUNCER_SERVICE"
       ;;
     *)
       log_err "Unknown systemd option: $command"
@@ -2669,7 +2911,7 @@ show_help()
   printf "  %-37s%s\n" "collections" "List installed CrowdSec collections"
   printf "  %-37s%s\n" "enroll <token>" "Enroll this instance with the CrowdSec console"
   printf "  %-37s%s\n" "trust <ca-cert-path>" "Trust a self-hosted hub's CA (run before register, if needed)"
-  printf "  %-37s%s\n" "register <url> <login> <pw> <key>" "Report to / consume decisions from a self-hosted hub (add --force to overwrite)"
+  printf "  %-37s%s\n" "register <url> <login> <pw> <key>" "Use a self-hosted hub ('-' asks for pw/key, --force overwrites)"
   printf "  %-37s%s\n" "block <IP> [duration]" "Add a CrowdSec decision"
   printf "  %-37s%s\n" "unblock <IP>" "Delete CrowdSec decisions for an IP"
   printf "  %-37s%s\n" "blocktest [IP] [duration]" "Block a test IP and verify nftables (default 1.2.3.4, 10m)"
@@ -2741,7 +2983,7 @@ main()
       if [ $rc -eq 2 ]; then
         echo
         echo "Reloading CrowdSec..."
-        $SUDO systemctl reload "$CROWDSEC_SERVICE"
+        svc reload "$CROWDSEC_SERVICE"
         return $?
       fi
 
