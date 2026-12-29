@@ -28,9 +28,11 @@ Kept in sync with `crdsectl.sh help` - run that directly if this drifts.
 | `blocktest [IP] [duration]`                       | Block a test IP and verify nftables (default 1.2.3.4, 10m)                    |
 | `logtest [IP]`                                    | Write real test log lines and verify the full log->decision pipeline          |
 | `duration [value]`                                | Show or set the default ban duration (e.g. 4h)                                |
-| `progressive [on\|off]`                           | Show or set progressive (escalating) ban duration                            |
+| `progressive [on\|off]`                           | Show or set progressive (escalating) ban duration                             |
+| `whitelist [host\|private]`                       | List whitelisted addresses or set the mode (default: `host`)                  |
+| `whitelist add\|remove <ip\|cidr>`                 | Add or remove own whitelist entries                                          |
 | `profile`                                         | Open profiles.yaml in $EDITOR (or vi), validate, and restart                  |
-| `capi send\|pull [on\|off]`                       | Show or set CAPI signal sharing / blocklist pulling                          |
+| `capi send\|pull [on\|off]`                       | Show or set CAPI signal sharing / blocklist pulling                           |
 | `capi register`                                   | Opt in to CrowdSec's Central API (off by default)                             |
 | `geoip source [url-prefix]`                       | Show or set geoip-enrich's GeoLite2 mmdb source (or set CRDSECTL_GEOIP_URL)   |
 | `firewall`                                        | Show CrowdSec nftables rules                                                  |
@@ -206,6 +208,61 @@ crdsectl progressive on    # enable it - uses CrowdSec's own stock formula, unch
 crdsectl progressive off   # disable it
 crdsectl profile           # open profiles.yaml directly in $EDITOR (or vi), validate, and restart
 ```
+
+## Whitelist: LAN and VPN addresses
+
+**Changed behaviour:** `install` and `update` now replace CrowdSec's hub parser `crowdsecurity/whitelists` with an own
+parser which only whitelists the server itself and Docker. This applies to existing installations too. LAN and VPN
+addresses, like a WireGuard gateway, can be banned after failed logins.
+
+The hub parser never bans private addresses, so hosts which reach the server through a LAN or a VPN could try passwords
+without limit.
+
+```bash
+crdsectl whitelist             # show the mode and the addresses
+crdsectl whitelist private     # switch back: never ban private addresses
+crdsectl whitelist host        # default: only the server itself and Docker
+```
+
+**Switching back:** `crdsectl whitelist private` whitelists the same addresses as before. The choice is kept by later
+`install` and `update` runs.
+
+| Mode      | Parser name               | Never banned                                                           |
+|-----------|---------------------------|------------------------------------------------------------------------|
+| `host`    | `local/whitelist-host`    | `::1`, `127.0.0.0/8`, `172.16.0.0/12` (Docker)                         |
+| `private` | `local/whitelist-private` | `::1`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`  |
+
+Both modes use the file `/etc/crowdsec/parsers/s02-enrich/local-whitelist.yaml`, which also records the selected mode.
+`install` and `update` rewrite it, so put additional whitelist entries into a separate file with a different parser
+name. If `local-whitelist.yaml` already exists with another parser name, the script leaves it and the hub parser
+unchanged.
+
+`upgrade` only updates the script. Run `crdsectl update` afterwards to apply the whitelist.
+
+### List and change entries
+
+```bash
+crdsectl whitelist                       # mode and all whitelisted addresses
+crdsectl whitelist add 10.8.0.5          # never ban one address
+crdsectl whitelist add 192.168.10.0/24   # or a network
+crdsectl whitelist remove 10.8.0.5       # take it out again
+```
+
+The list shows the addresses of every whitelist parser in `/etc/crowdsec/parsers/s02-enrich`, also of hub parsers like
+`crowdsecurity/public-dns-allowlist` and of files you wrote yourself. Entries which are expressions are only marked.
+Whitelists in `/etc/crowdsec/postoverflows` are not listed.
+
+| What                    | File                          | How to change                              |
+|-------------------------|-------------------------------|--------------------------------------------|
+| Entries of the mode     | `local-whitelist.yaml`        | `crdsectl whitelist host` or `private`     |
+| Own entries             | `local-whitelist-custom.yaml` | `crdsectl whitelist add` or `remove`       |
+| Other whitelist parsers | any other file                | edit the file, then `crdsectl reload`      |
+
+`add` and `remove` validate the configuration and reload CrowdSec. `install` and `update` do not change own entries.
+Adding an address does not remove an active ban, use `crdsectl unblock <ip>` for that.
+
+**Your own LAN or VPN address can get banned after a few failed logins, including SSH.** Remove a ban with
+`crdsectl unblock <ip>` from another address or the console.
 
 ## Central API (CAPI)
 

@@ -63,6 +63,15 @@ CRDSECTL_ACQUIS_FILE="${CROWDSEC_ACQUIS_DIR}/domino.yaml"
 CRDSECTL_PARSER_FILE="${CROWDSEC_PARSER_DIR}/domino-auth.yaml"
 CRDSECTL_SCENARIO_FILE="${CROWDSEC_SCENARIO_DIR}/domino-auth-bf.yaml"
 
+# Whitelist parser. The hub one (crowdsecurity/whitelists) covers all private
+# ranges, so hosts reached through a LAN or VPN are never banned. crdsectl
+# replaces it with its own parser. Its "name:" line records the selected mode,
+# "host" (default) or "private". See "crdsectl whitelist".
+CROWDSEC_ENRICH_DIR="/etc/crowdsec/parsers/s02-enrich"
+CROWDSEC_HUB_WHITELIST_FILE="${CROWDSEC_ENRICH_DIR}/whitelists.yaml"
+CRDSECTL_WHITELIST_FILE="${CROWDSEC_ENRICH_DIR}/local-whitelist.yaml"
+CRDSECTL_WHITELIST_CUSTOM_FILE="${CROWDSEC_ENRICH_DIR}/local-whitelist-custom.yaml"
+
 CRDSECTL_INSTALL_PATH="/usr/local/bin/crdsectl"
 
 # CRDSECTL_URL is only used for a piped remote install, e.g.:
@@ -475,6 +484,39 @@ EOF
 }
 
 
+# $1 is the mode: "host" (loopback and Docker) or "private" (all private ranges)
+generate_whitelist()
+{
+  local mode="$1"
+  local reason="loopback and Docker addresses"
+  [ "$mode" = "private" ] && reason="loopback and all private addresses"
+
+  cat <<EOF
+# ---------------------------------------------------------------------------
+# CrowdSec whitelist
+# Managed by crdsectl - changes are overwritten by "crdsectl update"
+# Add own whitelist entries in a separate parser file with a different name
+# ---------------------------------------------------------------------------
+
+name: local/whitelist-${mode}
+description: "Whitelist ${reason}"
+
+whitelist:
+  reason: "${reason}"
+  ip:
+    - "::1"
+  cidr:
+    - "127.0.0.0/8"
+    - "172.16.0.0/12"
+EOF
+
+  if [ "$mode" = "private" ]; then
+    echo '    - "10.0.0.0/8"'
+    echo '    - "192.168.0.0/16"'
+  fi
+}
+
+
 ###############################################################################
 # Managed configuration installation
 ###############################################################################
@@ -662,6 +704,390 @@ upgrade_self()
 }
 
 
+###############################################################################
+# Whitelist mode
+###############################################################################
+
+has_hub_whitelist()
+{
+  $SUDO test -e "$CROWDSEC_HUB_WHITELIST_FILE"
+}
+
+
+# Prints "host" or "private" if the whitelist file is managed by crdsectl
+get_whitelist_mode()
+{
+  $SUDO sed -n -E 's/^name: local\/whitelist-(host|private)$/\1/p' "$CRDSECTL_WHITELIST_FILE" 2>/dev/null
+}
+
+
+# A file with this name which crdsectl does not manage
+has_own_whitelist_file()
+{
+  $SUDO test -e "$CRDSECTL_WHITELIST_FILE" && [ -z "$(get_whitelist_mode)" ]
+}
+
+
+format_whitelist_state()
+{
+  if ! have_command cscli; then
+    echo "unknown (CrowdSec not installed)"
+    return
+  fi
+
+  local state
+
+  case "$(get_whitelist_mode)" in
+    host)
+      state="host (LAN and VPN addresses can be banned)"
+      ;;
+
+    private)
+      state="private (private addresses are never banned)"
+      ;;
+
+    *)
+      if has_own_whitelist_file; then
+        echo "not managed (own ${CRDSECTL_WHITELIST_FILE})"
+      else
+        echo "not applied yet - run 'crdsectl update'"
+      fi
+      return
+      ;;
+  esac
+
+  if has_hub_whitelist; then
+    state="${state}, but crowdsecurity/whitelists is installed too - run 'crdsectl update'"
+  fi
+
+  echo "$state"
+}
+
+
+# Writes the whitelist for the mode and removes the hub parser. Without a mode
+# the current one is kept, "host" if none has been selected yet.
+# Return codes: 0 unchanged, 1 error, 2 changed
+apply_whitelist_mode()
+{
+  local mode="$1"
+
+  if [ -z "$mode" ]; then
+    mode=$(get_whitelist_mode)
+    [ -n "$mode" ] || mode="host"
+  fi
+
+  case "$mode" in
+    host|private)
+      ;;
+
+    *)
+      log_err "Unknown whitelist mode: '$mode' (use 'host' or 'private')"
+      return 1
+      ;;
+  esac
+
+  if has_own_whitelist_file; then
+    log_err "${CRDSECTL_WHITELIST_FILE} exists and is not managed by crdsectl. Move or rename it first."
+    return 1
+  fi
+
+  local tmpdir
+  tmpdir=$(mktemp -d) || return 1
+
+  local new_file="${tmpdir}/local-whitelist.yaml"
+  local backup="${tmpdir}/local-whitelist.bak"
+  local existed="no"
+  local removed="no"
+  local changed=0
+  local rc
+
+  generate_whitelist "$mode" > "$new_file"
+
+  make_backup "$CRDSECTL_WHITELIST_FILE" "$backup" && existed="yes"
+
+  # Own parser first, so loopback stays whitelisted all the time
+  $SUDO mkdir -p "$CROWDSEC_ENRICH_DIR" || {
+    rm -rf "$tmpdir"
+    return 1
+  }
+
+  install_generated_file "$new_file" "$CRDSECTL_WHITELIST_FILE"
+  rc=$?
+  [ $rc -eq 2 ] && changed=1
+  if [ $rc -ne 0 ] && [ $rc -ne 2 ]; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  if has_hub_whitelist; then
+    if ! $SUDO cscli parsers remove crowdsecurity/whitelists --force; then
+      restore_file "$CRDSECTL_WHITELIST_FILE" "$backup" "$existed"
+      rm -rf "$tmpdir"
+      return 1
+    fi
+    removed="yes"
+    changed=1
+  fi
+
+  if [ "$changed" -eq 1 ] && ! $SUDO crowdsec -t; then
+    log_err "CrowdSec configuration validation failed. Restoring previous whitelist."
+    restore_file "$CRDSECTL_WHITELIST_FILE" "$backup" "$existed"
+    [ "$removed" = "yes" ] && $SUDO cscli parsers install crowdsecurity/whitelists
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  rm -rf "$tmpdir"
+
+  if [ "$mode" = "host" ] && [ "$removed" = "yes" ]; then
+    log_info "LAN and VPN addresses can now be banned. 'crdsectl whitelist private' allows them again."
+  fi
+
+  [ "$changed" -eq 1 ] && return 2
+  return 0
+}
+
+
+# Accepts an IPv4 or IPv6 address, optionally with a prefix length. A prefix of
+# 0 is refused, it would whitelist everything.
+is_valid_address()
+{
+  local address="${1%%/*}"
+  local prefix=""
+  local max=32
+
+  case "$1" in
+    */*)
+      prefix="${1#*/}"
+      [[ "$prefix" =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+      ;;
+  esac
+
+  if [[ "$address" =~ ^[0-9a-fA-F:]+$ && "$address" == *:*:* ]]; then
+    max=128
+  else
+    local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    [[ "$address" =~ ^${octet}(\.${octet}){3}$ ]] || return 1
+  fi
+
+  [ -z "$prefix" ] || [ "$prefix" -le "$max" ]
+}
+
+
+get_custom_entries()
+{
+  $SUDO sed -n -E 's/^    - "([^"]*)"$/\1/p' "$CRDSECTL_WHITELIST_CUSTOM_FILE" 2>/dev/null
+}
+
+
+# $@ are the entries, addresses and networks
+generate_custom_whitelist()
+{
+  local entry
+  local ips=""
+  local cidrs=""
+
+  for entry in "$@"; do
+    case "$entry" in
+      */*)
+        cidrs="${cidrs}    - \"${entry}\"\n"
+        ;;
+
+      *)
+        ips="${ips}    - \"${entry}\"\n"
+        ;;
+    esac
+  done
+
+  cat <<'EOF'
+# ---------------------------------------------------------------------------
+# CrowdSec whitelist - own entries
+# Managed by "crdsectl whitelist add|remove", not changed by "update"
+# ---------------------------------------------------------------------------
+
+name: local/whitelist-custom
+description: "Own whitelist entries"
+
+whitelist:
+  reason: "own whitelist entries"
+EOF
+
+  [ -n "$ips" ] && printf "  ip:\n${ips}"
+  [ -n "$cidrs" ] && printf "  cidr:\n${cidrs}"
+  return 0
+}
+
+
+# $1 is "add" or "remove", $2 the address or network
+change_custom_whitelist()
+{
+  local action="$1"
+  local entry="$2"
+
+  if ! is_valid_address "$entry"; then
+    log_err "Not a valid IP address or network: '${entry}'"
+    return 1
+  fi
+
+  require_root || return 1
+
+  if ! have_command cscli; then
+    log_err "CrowdSec is not installed."
+    return 1
+  fi
+
+  if $SUDO test -e "$CRDSECTL_WHITELIST_CUSTOM_FILE" &&
+     ! $SUDO grep -q "^name: local/whitelist-custom$" "$CRDSECTL_WHITELIST_CUSTOM_FILE"; then
+    log_err "${CRDSECTL_WHITELIST_CUSTOM_FILE} exists and is not managed by crdsectl. Move or rename it first."
+    return 1
+  fi
+
+  local entries=()
+  local current
+  local found="no"
+
+  for current in $(get_custom_entries); do
+    if [ "$current" = "$entry" ]; then
+      found="yes"
+      [ "$action" = "remove" ] && continue
+    fi
+    entries+=("$current")
+  done
+
+  if [ "$action" = "add" ]; then
+    if [ "$found" = "yes" ]; then
+      echo "${entry} is already whitelisted."
+      return 0
+    fi
+    entries+=("$entry")
+  elif [ "$found" = "no" ]; then
+    log_err "${entry} is not one of the own entries. Entries of a mode or another parser cannot be removed here."
+    return 1
+  fi
+
+  local tmpdir
+  tmpdir=$(mktemp -d) || return 1
+
+  local new_file="${tmpdir}/custom.yaml"
+  local backup="${tmpdir}/custom.bak"
+  local existed="no"
+
+  make_backup "$CRDSECTL_WHITELIST_CUSTOM_FILE" "$backup" && existed="yes"
+
+  # Without entries there is nothing to whitelist, the file is removed
+  if [ ${#entries[@]} -eq 0 ]; then
+    $SUDO rm -f "$CRDSECTL_WHITELIST_CUSTOM_FILE" || {
+      rm -rf "$tmpdir"
+      return 1
+    }
+  else
+    generate_custom_whitelist "${entries[@]}" > "$new_file"
+
+    $SUDO mkdir -p "$CROWDSEC_ENRICH_DIR" || {
+      rm -rf "$tmpdir"
+      return 1
+    }
+
+    install_generated_file "$new_file" "$CRDSECTL_WHITELIST_CUSTOM_FILE"
+    if [ $? -eq 1 ]; then
+      rm -rf "$tmpdir"
+      return 1
+    fi
+  fi
+
+  if ! $SUDO crowdsec -t; then
+    log_err "CrowdSec configuration validation failed. Restoring previous whitelist."
+    restore_file "$CRDSECTL_WHITELIST_CUSTOM_FILE" "$backup" "$existed"
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  rm -rf "$tmpdir"
+
+  echo
+  echo "Reloading CrowdSec..."
+  svc reload "$CROWDSEC_SERVICE" || return 1
+
+  if [ "$action" = "add" ]; then
+    echo
+    echo "An active ban stays until it expires, remove it with: crdsectl unblock <IP>"
+  fi
+}
+
+
+# Lists the addresses of every whitelist parser, also ones not from crdsectl.
+# Entries which are expressions are not listed, only marked.
+list_whitelist_entries()
+{
+  local file
+
+  for file in "$CROWDSEC_ENRICH_DIR"/*.yaml; do
+    $SUDO grep -q "^whitelist:" "$file" 2>/dev/null || continue
+
+    $SUDO awk -v file="$file" -v quote="'" '
+      /^name:/ { name = $2; next }
+      /^whitelist:/ { inside = 1; printf "\n%s  (%s)\n", name, file; next }
+      inside && /^[^ \t#]/ { inside = 0 }
+      !inside || /^[ \t]*#/ { next }
+      /^[ \t]+(ip|cidr):/ { list = 1; next }
+      /^[ \t]+expression:/ { list = 0; print "  (expressions, see the file)"; next }
+      /^[ \t]+[a-z_]+:/ { list = 0; next }
+      list && /^[ \t]*-/ {
+        sub(/^[ \t]*-[ \t]*/, "")
+        sub(/[ \t]+#.*$/, "")
+        gsub("[\"" quote " \t\r]", "")
+        print "  " $0
+      }
+    ' "$file"
+  done
+}
+
+
+show_or_set_whitelist()
+{
+  local action="$1"
+  local entry="$2"
+
+  case "$action" in
+    ""|list)
+      printf "%-24s :  %s\n" "Whitelist mode" "$(format_whitelist_state)"
+      list_whitelist_entries
+      echo
+      return 0
+      ;;
+
+    add|remove)
+      change_custom_whitelist "$action" "$entry"
+      return
+      ;;
+  esac
+
+  require_root || return 1
+
+  if ! have_command cscli; then
+    log_err "CrowdSec is not installed."
+    return 1
+  fi
+
+  apply_whitelist_mode "$action"
+  local rc=$?
+
+  if [ $rc -eq 0 ]; then
+    echo "Whitelist mode is already '$action'."
+    return 0
+  fi
+
+  [ $rc -eq 2 ] || return 1
+
+  echo
+  echo "Reloading CrowdSec..."
+  svc reload "$CROWDSEC_SERVICE" || return 1
+
+  echo
+  printf "%-24s :  %s\n" "Whitelist mode" "$(format_whitelist_state)"
+}
+
+
 update_domino_config()
 {
   local log_file_override="$1"
@@ -773,6 +1199,25 @@ update_domino_config()
     rm -rf "$tmpdir"
   fi
 
+  # A whitelist file of the admin's own is kept, and so is the hub parser
+  if has_own_whitelist_file; then
+    log_info "${CRDSECTL_WHITELIST_FILE} is not managed by crdsectl - whitelist left unchanged."
+  else
+    apply_whitelist_mode
+    case $? in
+      0)
+        ;;
+
+      2)
+        changed=1
+        ;;
+
+      *)
+        return 1
+        ;;
+    esac
+  fi
+
   if enable_progressive_default; then
     changed=1
   fi
@@ -858,7 +1303,6 @@ configure_engine_alpine()
 
   $SUDO cscli hub update || return 1
   $SUDO cscli collections install crowdsecurity/linux || return 1
-  $SUDO cscli parsers install crowdsecurity/whitelists || return 1
 }
 
 
@@ -1848,6 +2292,7 @@ show_status()
 
   printf "%-24s :  %s\n" "Default ban duration" "$(format_ban_duration || echo 'not set')"
   printf "%-24s :  %s\n" "Progressive ban" "$(format_progressive_state || echo 'unknown')"
+  printf "%-24s :  %s\n" "Whitelist mode" "$(format_whitelist_state)"
 
   echo
 
@@ -2874,6 +3319,13 @@ show_config()
   printf "%-24s :  %s\n" "Parser" "$CRDSECTL_PARSER_FILE"
   printf "%-24s :  %s\n" "Scenario" "$CRDSECTL_SCENARIO_FILE"
   echo
+  echo "Whitelist:"
+  printf "%-24s :  %s\n" "Whitelist mode" "$(format_whitelist_state)"
+  if [ -n "$(get_whitelist_mode)" ]; then
+    printf "%-24s :  %s\n" "Parser" "$CRDSECTL_WHITELIST_FILE"
+  fi
+  list_whitelist_entries
+  echo
   printf "%-24s :  %s\n" "crdsectl command" "$CRDSECTL_INSTALL_PATH"
   echo
 }
@@ -2918,6 +3370,8 @@ show_help()
   printf "  %-37s%s\n" "logtest [IP]" "Write real test log lines and verify the full log->decision pipeline"
   printf "  %-37s%s\n" "duration [value]" "Show or set the default ban duration (e.g. 4h)"
   printf "  %-37s%s\n" "progressive [on|off]" "Show or set progressive (escalating) ban duration"
+  printf "  %-37s%s\n" "whitelist [host|private]" "List whitelisted addresses or set the mode (default host: LAN/VPN can be banned)"
+  printf "  %-37s%s\n" "whitelist add|remove <IP|CIDR>" "Add or remove own whitelist entries"
   printf "  %-37s%s\n" "profile" "Open profiles.yaml in \$EDITOR (or vi), validate, and restart"
   printf "  %-37s%s\n" "capi send|pull [on|off]" "Show or set CAPI signal sharing / blocklist pulling"
   printf "  %-37s%s\n" "capi register" "Opt in to CrowdSec's Central API (off by default)"
@@ -3053,6 +3507,10 @@ main()
 
     progressive)
       show_or_set_progressive "$2"
+      ;;
+
+    whitelist)
+      show_or_set_whitelist "$2" "$3"
       ;;
 
     profile)
